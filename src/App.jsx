@@ -3,14 +3,14 @@ import {
   Container, Box, Stack, Typography, TextField, Button, Card, CardContent,
   Tabs, Tab, Select, MenuItem, FormControl, InputLabel, Table, TableHead,
   TableBody, TableRow, TableCell, TableSortLabel, Avatar, Alert, CircularProgress,
-  Link, Tooltip, Divider, AppBar, Toolbar, TableContainer,
+  Link, Tooltip, Divider, AppBar, Toolbar, TableContainer, ToggleButton, ToggleButtonGroup,
 } from "@mui/material";
 import Chart from "chart.js/auto";
 import { TreemapController, TreemapElement } from "chartjs-chart-treemap";
-import { parseRepo, makeApi, getRepoMeta, getContributorStats } from "./lib/github.js";
+import { parseRepo, makeApi, getRepoMeta, getContributorStats, getStatsArray } from "./lib/github.js";
 import {
   colorFor, HEAT_COLORS, fmt, METRICS, nounFor,
-  metricValue, contributorTotal, rankedContributors, weekOfYear,
+  contributorTotal, rankedContributors, weekOfYear,
 } from "./lib/metrics.js";
 
 Chart.register(TreemapController, TreemapElement);
@@ -78,49 +78,90 @@ function PieView({ stats, metric }) {
   );
 }
 
-function LineView({ stats, weeks, metric }) {
+// Repo-wide commit activity. "Per day" uses GitHub's commit_activity endpoint
+// (daily totals for the last ~year); "Per hour" uses punch_card (commits by hour
+// of day, aggregated across all history). Both are commit counts, all contributors.
+function OverTimeView({ commitActivity, punchCard }) {
+  const [gran, setGran] = useState("day");
+
   const build = () => {
-    const { items } = rankedContributors(stats, metric, 10);
-    const labels = weeks.map((w) => new Date(w * 1000).toISOString().slice(0, 10));
-    const datasets = items.map((it, i) => {
-      const byWeek = new Map(it.raw.weeks.map((w) => [w.w, metricValue(w, metric)]));
-      let cum = 0;
-      const data = weeks.map((w) => {
-        cum += byWeek.get(w) || 0;
-        return cum;
+    if (gran === "day") {
+      // flatten weeks × 7 days into a daily series (week timestamp = Sunday 00:00 UTC)
+      const points = [];
+      (commitActivity || []).forEach((wk) => {
+        (wk.days || []).forEach((count, i) => {
+          points.push({ t: (wk.week + i * 86400) * 1000, v: count });
+        });
       });
-      const col = colorFor(i);
+      points.sort((a, b) => a.t - b.t);
+      const labels = points.map((p) => new Date(p.t).toISOString().slice(0, 10));
+      const data = points.map((p) => p.v);
       return {
-        label: it.login,
-        data,
-        borderColor: col,
-        backgroundColor: col,
-        borderWidth: 2,
-        pointRadius: 0,
-        tension: 0.15,
+        type: "bar",
+        data: {
+          labels,
+          datasets: [
+            { label: "Commits", data, backgroundColor: "#0969da", borderWidth: 0, barPercentage: 1, categoryPercentage: 1 },
+          ],
+        },
+        options: {
+          responsive: true,
+          maintainAspectRatio: false,
+          plugins: {
+            legend: { display: false },
+            tooltip: { callbacks: { label: (c) => ` ${fmt(c.parsed.y)} commits` } },
+          },
+          scales: {
+            x: { ticks: { maxTicksLimit: 12, font: { size: 11 } }, grid: { display: false } },
+            y: { beginAtZero: true, ticks: { precision: 0 } },
+          },
+        },
       };
+    }
+    // per hour: sum punch_card commits across all days-of-week, per hour 0–23
+    const byHour = new Array(24).fill(0);
+    (punchCard || []).forEach(([, h, c]) => {
+      byHour[h] += c;
     });
+    const labels = byHour.map((_, h) => String(h).padStart(2, "0"));
     return {
-      type: "line",
-      data: { labels, datasets },
+      type: "bar",
+      data: { labels, datasets: [{ label: "Commits", data: byHour, backgroundColor: "#0969da", borderWidth: 0 }] },
       options: {
         responsive: true,
         maintainAspectRatio: false,
-        interaction: { mode: "index", intersect: false },
-        plugins: { legend: { position: "right", labels: { boxWidth: 12, font: { size: 12 } } } },
+        plugins: {
+          legend: { display: false },
+          tooltip: { callbacks: { title: (t) => `${t[0].label}:00`, label: (c) => ` ${fmt(c.parsed.y)} commits` } },
+        },
         scales: {
-          x: { ticks: { maxTicksLimit: 12, font: { size: 11 } }, grid: { display: false } },
-          y: { beginAtZero: true, ticks: { callback: (v) => fmt(v) } },
+          x: { grid: { display: false }, title: { display: true, text: "Hour of day (UTC)" } },
+          y: { beginAtZero: true, ticks: { precision: 0 } },
         },
       },
     };
   };
+
+  const hasData = gran === "day" ? commitActivity && commitActivity.length > 0 : punchCard && punchCard.length > 0;
+
   return (
     <Box>
-      <Typography variant="body2" color="text.secondary" sx={{ mb: 2 }}>
-        Running cumulative {nounFor(metric)} per contributor (top 10).
-      </Typography>
-      <ChartCanvas build={build} deps={[stats, weeks, metric]} />
+      <Stack direction="row" justifyContent="space-between" alignItems="center" spacing={2} sx={{ mb: 2 }} flexWrap="wrap" useFlexGap>
+        <Typography variant="body2" color="text.secondary">
+          {gran === "day"
+            ? "Commits per day across the whole repo (last ~year)."
+            : "Commits by hour of day (UTC), aggregated across all history."}
+        </Typography>
+        <ToggleButtonGroup size="small" exclusive value={gran} onChange={(e, v) => v && setGran(v)}>
+          <ToggleButton value="day">Per day</ToggleButton>
+          <ToggleButton value="hour">Per hour</ToggleButton>
+        </ToggleButtonGroup>
+      </Stack>
+      {hasData ? (
+        <ChartCanvas build={build} deps={[gran, commitActivity, punchCard]} />
+      ) : (
+        <Typography color="text.secondary">No activity data available for this view.</Typography>
+      )}
     </Box>
   );
 }
@@ -351,7 +392,7 @@ export default function App() {
     setStatus({ kind: "info", text: `Loading ${parsed.owner}/${parsed.repo}…` });
     const api = makeApi(token.trim());
     try {
-      const [meta, statsRaw] = await Promise.all([
+      const [meta, statsRaw, commitActivity, punchCard] = await Promise.all([
         getRepoMeta(api, parsed.owner, parsed.repo),
         getContributorStats(api, parsed.owner, parsed.repo, (n) =>
           setStatus({
@@ -359,6 +400,9 @@ export default function App() {
             text: `GitHub is computing statistics (first request can take a moment)… retry ${n}`,
           })
         ),
+        // repo-wide activity for the Over time tab; non-fatal if unavailable
+        getStatsArray(api, parsed.owner, parsed.repo, "commit_activity").catch(() => null),
+        getStatsArray(api, parsed.owner, parsed.repo, "punch_card").catch(() => null),
       ]);
       const stats = (statsRaw || []).filter((c) => c && c.author && c.weeks);
       if (!stats.length) {
@@ -372,7 +416,7 @@ export default function App() {
       stats.forEach((c) => c.weeks.forEach((w) => {
         commits += w.c; added += w.a; removed += w.d;
       }));
-      setData({ meta, stats, weeks, totals: { commits, added, removed } });
+      setData({ meta, stats, weeks, totals: { commits, added, removed }, commitActivity, punchCard });
       setStatus({ kind: "success", text: `Loaded ${stats.length} contributors for ${parsed.owner}/${parsed.repo}.` });
     } catch (err) {
       setStatus({ kind: "error", text: err.message || String(err) });
@@ -628,12 +672,14 @@ export default function App() {
 
             <Card variant="outlined">
               <CardContent>
-                {view.weeks.length === 0 ? (
+                {tab === "line" ? (
+                  // repo-wide; not affected by the contributor/date filters
+                  <OverTimeView commitActivity={data.commitActivity} punchCard={data.punchCard} />
+                ) : view.weeks.length === 0 ? (
                   <Typography color="text.secondary">No contributions match the current filters.</Typography>
                 ) : (
                   <>
                     {tab === "pie" && <PieView stats={view.stats} metric={metric} />}
-                    {tab === "line" && <LineView stats={view.stats} weeks={view.weeks} metric={metric} />}
                     {tab === "tree" && <TreeView stats={view.stats} metric={metric} />}
                     {tab === "heat" && <HeatView stats={view.stats} weeks={view.weeks} />}
                     {tab === "table" && <TableView stats={view.stats} />}
@@ -645,6 +691,14 @@ export default function App() {
             <Typography variant="caption" color="text.secondary" sx={{ display: "block", mt: 3, textAlign: "center" }}>
               Note: line counts come from GitHub's contributor-stats API, which counts every changed line — it can't
               distinguish substantive edits from trivial ones (for example, whitespace-only reformatting).
+            </Typography>
+            <Typography variant="caption" color="text.secondary" sx={{ display: "block", mt: 1, textAlign: "center" }}>
+              Contributors are attributed by GitHub account. Commits authored with an email that isn't linked to a
+              GitHub account may be missing or split across identities — to fix this, add the email under{" "}
+              <Link href="https://github.com/settings/emails" target="_blank" rel="noopener">
+                GitHub → Settings → Emails
+              </Link>
+              .
             </Typography>
           </Box>
         )}

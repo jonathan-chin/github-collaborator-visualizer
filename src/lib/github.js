@@ -64,3 +64,24 @@ export async function getContributorStats(api, owner, repo, onWait) {
   }
   throw new Error("GitHub is still computing stats for this repo. Please try again in a minute.");
 }
+
+// Generic fetch for the array-returning stats endpoints (commit_activity, punch_card),
+// which share the same 202-while-computing behavior as stats/contributors.
+export async function getStatsArray(api, owner, repo, kind) {
+  for (let attempt = 0; attempt < 8; attempt++) {
+    const res = await api(`/repos/${owner}/${repo}/stats/${kind}`);
+    if (res.status === 202) {
+      await sleep(1500 + attempt * 1000);
+      continue;
+    }
+    if (res.status === 204) return [];
+    if (!res.ok) throw new Error("GitHub error " + res.status + " fetching " + kind + ".");
+    const data = await res.json();
+    if (!Array.isArray(data)) {
+      await sleep(1500);
+      continue;
+    }
+    return data;
+  }
+  throw new Error("GitHub is still computing " + kind + ".");
+}
